@@ -44,9 +44,15 @@ class StockPricePredictor:
         logger.info(f"Downloading data for {self.ticker} from {self.start} to {self.end or 'today'}")
         self.df = yf.download(self.ticker, start=self.start, end=self.end)
         self.df = self.df[['Close']].dropna().astype('float32')
-        self.scaled = self.scaler.fit_transform(self.df[['Close']].values)
+        values = self.df[['Close']].values
+        n_samples = len(values) - self.window - self.horizon + 1
+        split = int(n_samples * 0.8)
+        # Fit the scaler only on prices seen by the training samples (inputs and targets),
+        # so that no information from the validation period leaks into training.
+        train_end = split + self.window + self.horizon - 1
+        self.scaler.fit(values[:train_end])
+        self.scaled = self.scaler.transform(values)
         self.X, self.y = self._make_sequences(self.scaled, self.window, self.horizon)
-        split = int(len(self.X) * 0.8)
         self.X_train, self.y_train = self.X[:split], self.y[:split]
         self.X_val, self.y_val = self.X[split:], self.y[split:]
         logger.info(f"Number of training samples: {len(self.X_train)}, validation samples: {len(self.X_val)}")
@@ -105,8 +111,17 @@ class StockPricePredictor:
         rmse_unscaled = float(np.mean(rmse_unscaled_per_h))
         logger.info(f"Val RMSE (scaled, mean over {self.horizon} steps): {rmse_scaled:.4f}")
         logger.info(f"Val RMSE (unscaled $, mean over {self.horizon} steps): {rmse_unscaled:.4f}")
-        for h, (rs, ru) in enumerate(zip(rmse_scaled_per_h, rmse_unscaled_per_h), start=1):
-            logger.info(f"  step+{h}: RMSE_scaled={rs:.4f}, RMSE_unscaled$={ru:.4f}")
+        # Naive baseline: tomorrow (and every later step) = last observed price in the window.
+        last_obs = self.scaler.inverse_transform(self.X_val[:, -1, :])
+        rmse_naive_per_h = []
+        for h in range(self.horizon):
+            y_true_h = self.scaler.inverse_transform(self.y_val[:, h].reshape(-1, 1))
+            rmse_naive_per_h.append(sqrt(mean_squared_error(y_true_h, last_obs)))
+        rmse_naive = float(np.mean(rmse_naive_per_h))
+        logger.info(f"Val RMSE naive 'next = last' (unscaled $): {rmse_naive:.4f} "
+                    f"-> model/naive = {rmse_unscaled / rmse_naive:.3f} (< 1 means the model beats the naive forecast)")
+        for h, (rs, ru, rn) in enumerate(zip(rmse_scaled_per_h, rmse_unscaled_per_h, rmse_naive_per_h), start=1):
+            logger.info(f"  step+{h}: RMSE_scaled={rs:.4f}, RMSE_unscaled$={ru:.4f}, RMSE_naive$={rn:.4f}")
         return rmse_scaled, rmse_unscaled
 
     def forecast(self, steps=None):
